@@ -1,0 +1,73 @@
+name: Build beta debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "index.html"
+      - "styles.css"
+      - "app.js"
+      - "vendor/**"
+      - "android/**"
+      - ".github/workflows/android-debug.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Write app config
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          node -e 'const fs=require("fs");const cfg={supabaseUrl:process.env.SUPABASE_URL||"",supabaseAnonKey:process.env.SUPABASE_ANON_KEY||""};fs.writeFileSync("android/app/src/main/assets/www/config.js","window.TIMECLOCK_CONFIG = "+JSON.stringify(cfg)+";\n");console.log("Supabase config in APK:", Boolean(cfg.supabaseUrl&&cfg.supabaseAnonKey));'
+
+      - name: Build debug APK
+        run: gradle -p android assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk time-clock-beta-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: time-clock-beta-debug-apk
+          path: time-clock-beta-debug.apk
+          if-no-files-found: error
+
+      - name: Publish beta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="Debug APK for beta testing. Built from commit ${GITHUB_SHA::7}."
+          if gh release view beta >/dev/null 2>&1; then
+            gh release edit beta --prerelease --title "Time Clock beta (debug APK)" --notes "$notes"
+            gh release upload beta time-clock-beta-debug.apk#time-clock-beta-debug.apk --clobber
+          else
+            gh release create beta time-clock-beta-debug.apk#time-clock-beta-debug.apk --prerelease --title "Time Clock beta (debug APK)" --notes "$notes"
+          fi
