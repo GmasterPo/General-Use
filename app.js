@@ -3,10 +3,23 @@
 
   const STORAGE_ENTRIES = "timeclock.entries.v1";
   const STORAGE_SETTINGS = "timeclock.settings.v1";
-  const SYNC_TABLE = "timeclock_state";
+  const SYNC_TABLE = "time_entries";
   const DAY_MS = 86400000;
   const MAX_BREAK_MINUTES = 1440;
   const MAX_NOTE_LENGTH = 200;
+
+  // Column names used in time_clock.time_entries. If the table uses other
+  // names, change them here and nowhere else.
+  const ENTRY_COLUMNS = {
+    id: "id",
+    userId: "user_id",
+    clockIn: "clock_in",
+    clockOut: "clock_out",
+    periodStart: "pay_period_start",
+    periodEnd: "pay_period_end",
+    notes: "notes",
+    breakMinutes: "break_minutes",
+  };
 
   const $ = (id) => document.getElementById(id);
 
@@ -77,6 +90,11 @@
     return new Date(utc.getUTCFullYear(), utc.getUTCMonth(), utc.getUTCDate());
   }
 
+  function dayStrFromNum(n) {
+    const d = new Date(n * DAY_MS);
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  }
+
   function dayNumFromDate(d) {
     return dayNumFromStr(toDateStr(d));
   }
@@ -124,8 +142,25 @@
   let addingPunch = false;
   let addFormShown = false;
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
   function makeId() {
-    return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === "x" ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
   }
 
   function closeForms() {
@@ -198,6 +233,13 @@
     return { startDay, endDay, start, endExclusive };
   }
 
+  // Pay period start and end dates (YYYY-MM-DD) that hold this entry's clock-in.
+  function payPeriodFor(entry) {
+    const inDate = new Date(entry.in);
+    const { startDay, endDay } = getPeriod(inDate);
+    return { start: dayStrFromNum(startDay), end: dayStrFromNum(endDay) };
+  }
+
   // Worked time of one entry inside [startMs, endMs), with the unpaid break removed.
   function entryDurationIn(entry, startMs, endMs, nowMs) {
     const inMs = Date.parse(entry.in);
@@ -228,7 +270,6 @@
       out: null,
       breakMinutes: 0,
       note: "",
-      updatedAt: Date.now(),
     });
     saveEntries();
     render();
@@ -240,7 +281,6 @@
     closeForms();
     const out = new Date().toISOString();
     active.out = Date.parse(out) < Date.parse(active.in) ? active.in : out;
-    active.updatedAt = Date.now();
     saveEntries();
     render();
   }
@@ -332,6 +372,7 @@
     if (editingId === id) closeForms();
     saveEntries();
     render();
+    deleteRemoteEntry(id);
   }
 
   els.addPunch.addEventListener("click", () => {
@@ -550,13 +591,12 @@
       const inIso = new Date(inMs).toISOString();
       const outIso = outMs === null ? null : new Date(outMs).toISOString();
       if (isNew) {
-        entries.push({ id: makeId(), in: inIso, out: outIso, breakMinutes, note, updatedAt: Date.now() });
+        entries.push({ id: makeId(), in: inIso, out: outIso, breakMinutes, note });
       } else {
         entry.in = inIso;
         entry.out = outIso;
         entry.breakMinutes = breakMinutes;
         entry.note = note;
-        entry.updatedAt = Date.now();
       }
       saveEntries();
       closeForms();
@@ -591,13 +631,14 @@
     }
   }
 
-  // ---------- cloud sync (Supabase + Google sign-in) ----------
+  // ---------- cloud sync (Supabase Auth + time_clock.time_entries) ----------
 
   const cloudConfig = window.TIMECLOCK_CONFIG || {};
   let syncClient = null;
   if (cloudConfig.supabaseUrl && cloudConfig.supabaseAnonKey && window.supabase && window.supabase.createClient) {
     try {
       syncClient = window.supabase.createClient(cloudConfig.supabaseUrl, cloudConfig.supabaseAnonKey, {
+        db: { schema: "time_clock" },
         auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
       });
     } catch {
@@ -638,34 +679,36 @@
     }
   }
 
-  function entryUpdatedAt(entry) {
-    const stamp = Number(entry.updatedAt);
-    if (Number.isFinite(stamp) && stamp > 0) return stamp;
-    const fromIn = Date.parse(entry.in);
-    return Number.isFinite(fromIn) ? fromIn : 0;
+  function rowToEntry(row) {
+    return {
+      id: row[ENTRY_COLUMNS.id],
+      in: row[ENTRY_COLUMNS.clockIn],
+      out: row[ENTRY_COLUMNS.clockOut] || null,
+      breakMinutes: Number(row[ENTRY_COLUMNS.breakMinutes]) || 0,
+      note: row[ENTRY_COLUMNS.notes] || "",
+    };
   }
 
-  function mergeEntries(localList, remoteList) {
-    const map = new Map();
-    for (const e of localList || []) {
-      if (e && e.id) map.set(e.id, e);
-    }
-    for (const e of remoteList || []) {
-      if (!e || !e.id) continue;
-      const existing = map.get(e.id);
-      if (!existing || entryUpdatedAt(e) > entryUpdatedAt(existing)) map.set(e.id, e);
-    }
-    return [...map.values()];
+  function entryToRow(entry, userId) {
+    const period = payPeriodFor(entry);
+    const row = {
+      [ENTRY_COLUMNS.id]: entry.id,
+      [ENTRY_COLUMNS.userId]: userId,
+      [ENTRY_COLUMNS.clockIn]: entry.in,
+      [ENTRY_COLUMNS.clockOut]: entry.out || null,
+      [ENTRY_COLUMNS.periodStart]: period.start,
+      [ENTRY_COLUMNS.periodEnd]: period.end,
+      [ENTRY_COLUMNS.notes]: entry.note || "",
+      [ENTRY_COLUMNS.breakMinutes]: getBreakMinutes(entry),
+    };
+    return row;
   }
 
-  // Replace local data with a copy from the cloud. Does not mark a change to push.
-  function adoptRemote(remoteEntries, remoteSettings) {
-    entries = Array.isArray(remoteEntries) ? remoteEntries : [];
-    settings = Object.assign({}, defaultSettings, remoteSettings || {});
+  // Replace local data with the cloud copy. Does not mark a change to push.
+  function adoptRemote(remoteEntries) {
+    entries = remoteEntries;
     saveJSON(STORAGE_ENTRIES, entries);
-    saveJSON(STORAGE_SETTINGS, settings);
     closeForms();
-    syncSettingsUI();
     render();
   }
 
@@ -679,6 +722,8 @@
     }, 600);
   }
 
+  // Upload every local entry to time_clock.time_entries. The upsert also refreshes
+  // the pay period dates of each entry when the pay period settings change.
   async function pushState() {
     if (!currentUser || !syncClient) return;
     if (pushing) {
@@ -691,16 +736,17 @@
     pushing = true;
     const user = currentUser;
     try {
-      const { error } = await syncClient.from(SYNC_TABLE).upsert(
-        {
-          user_id: user.id,
-          entries,
-          settings,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "user_id" }
-      );
-      if (error) throw error;
+      for (const entry of entries) {
+        if (!UUID_RE.test(entry.id)) entry.id = makeId();
+      }
+      if (entries.length > 0) {
+        const rows = entries.map((entry) => entryToRow(entry, user.id));
+        const { error } = await syncClient
+          .from(SYNC_TABLE)
+          .upsert(rows, { onConflict: ENTRY_COLUMNS.id });
+        if (error) throw error;
+      }
+      saveJSON(STORAGE_ENTRIES, entries);
       if (currentUser && currentUser.id === user.id) {
         pendingPush = false;
         setSyncMessage("Synced");
@@ -714,8 +760,24 @@
     }
   }
 
-  // mergeLocal is true on sign-in: keep punches from this device and combine them
-  // with the cloud copy. Later pulls take the cloud copy as the source of truth.
+  async function deleteRemoteEntry(id) {
+    if (!currentUser || !syncClient || !UUID_RE.test(id)) return;
+    const user = currentUser;
+    try {
+      const { error } = await syncClient
+        .from(SYNC_TABLE)
+        .delete()
+        .eq(ENTRY_COLUMNS.id, id)
+        .eq(ENTRY_COLUMNS.userId, user.id);
+      if (error) throw error;
+    } catch {
+      setSyncMessage("Could not delete the punch from the cloud.");
+    }
+  }
+
+  // mergeLocal is true on sign-in: keep punches from this device, give them real
+  // ids, and add the rows that only exist in the cloud. Later pulls take the
+  // cloud rows as the source of truth.
   async function pullState(mergeLocal) {
     if (!currentUser || !syncClient || pushing) return;
     const user = currentUser;
@@ -723,24 +785,22 @@
     try {
       const { data, error } = await syncClient
         .from(SYNC_TABLE)
-        .select("entries, settings")
-        .eq("user_id", user.id)
-        .maybeSingle();
+        .select("*")
+        .eq(ENTRY_COLUMNS.userId, user.id)
+        .order(ENTRY_COLUMNS.clockIn, { ascending: true });
       if (error) throw error;
       if (!currentUser || currentUser.id !== user.id) return;
-      if (data) {
-        if (mergeLocal || pendingPush) {
-          entries = mergeEntries(entries, data.entries);
-          saveJSON(STORAGE_ENTRIES, entries);
-          render();
-          await pushState();
-        } else {
-          adoptRemote(data.entries, data.settings);
-          setSyncMessage("Synced");
-        }
-      } else {
-        // No cloud copy yet: upload what is on this device.
+      const remote = (data || []).map(rowToEntry);
+      if (mergeLocal || pendingPush) {
+        const remoteIds = new Set(remote.map((e) => e.id));
+        const localOnly = entries.filter((e) => !remoteIds.has(e.id));
+        entries = remote.concat(localOnly);
+        saveJSON(STORAGE_ENTRIES, entries);
+        render();
         await pushState();
+      } else {
+        adoptRemote(remote);
+        setSyncMessage("Synced");
       }
     } catch {
       setSyncMessage("Could not reach the cloud. Changes are saved on this device.");
@@ -766,19 +826,13 @@
 
   if (syncClient) {
     syncClient.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_OUT" || !session) {
-        if (event === "SIGNED_OUT") {
-          setTimeout(() => {
-            applyUser(null, false);
-          }, 0);
-        } else if (event === "INITIAL_SESSION") {
-          setTimeout(() => {
-            applyUser(null, false);
-          }, 0);
-        }
+      if (event === "SIGNED_OUT") {
+        setTimeout(() => {
+          applyUser(null, false);
+        }, 0);
         return;
       }
-      if (event === "SIGNED_IN" || event === "INITIAL_SESSION") {
+      if ((event === "SIGNED_IN" || event === "INITIAL_SESSION") && session && session.user) {
         const user = session.user;
         setTimeout(() => {
           applyUser(user, true);
