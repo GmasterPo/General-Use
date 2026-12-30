@@ -18,8 +18,12 @@
     periodStart: "pay_period_start",
     periodEnd: "pay_period_end",
     notes: "notes",
-    breakMinutes: "break_minutes",
+    updatedAt: "updated_at",
   };
+
+  // The time_entries table has no break column, so the unpaid break travels
+  // inside notes as a short prefix: "[[break:30]] note text".
+  const BREAK_PREFIX_RE = /^\[\[break:(\d+)\]\] ?/;
 
   const $ = (id) => document.getElementById(id);
 
@@ -680,28 +684,37 @@
   }
 
   function rowToEntry(row) {
+    let notes = row[ENTRY_COLUMNS.notes] || "";
+    let breakMinutes = 0;
+    const match = notes.match(BREAK_PREFIX_RE);
+    if (match) {
+      breakMinutes = Number(match[1]) || 0;
+      notes = notes.slice(match[0].length);
+    }
     return {
       id: row[ENTRY_COLUMNS.id],
       in: row[ENTRY_COLUMNS.clockIn],
       out: row[ENTRY_COLUMNS.clockOut] || null,
-      breakMinutes: Number(row[ENTRY_COLUMNS.breakMinutes]) || 0,
-      note: row[ENTRY_COLUMNS.notes] || "",
+      breakMinutes,
+      note: notes,
     };
   }
 
   function entryToRow(entry, userId) {
     const period = payPeriodFor(entry);
-    const row = {
+    const breakMinutes = getBreakMinutes(entry);
+    const note = (entry.note || "").trim();
+    const notes = breakMinutes > 0 ? `[[break:${breakMinutes}]] ${note}`.trim() : note;
+    return {
       [ENTRY_COLUMNS.id]: entry.id,
       [ENTRY_COLUMNS.userId]: userId,
       [ENTRY_COLUMNS.clockIn]: entry.in,
       [ENTRY_COLUMNS.clockOut]: entry.out || null,
       [ENTRY_COLUMNS.periodStart]: period.start,
       [ENTRY_COLUMNS.periodEnd]: period.end,
-      [ENTRY_COLUMNS.notes]: entry.note || "",
-      [ENTRY_COLUMNS.breakMinutes]: getBreakMinutes(entry),
+      [ENTRY_COLUMNS.notes]: notes,
+      [ENTRY_COLUMNS.updatedAt]: new Date().toISOString(),
     };
-    return row;
   }
 
   // Replace local data with the cloud copy. Does not mark a change to push.

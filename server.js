@@ -23,9 +23,17 @@ const MIME = {
   ".sql": "text/plain; charset=utf-8",
 };
 
+// Freebuff secrets can keep their original letter case, for example Supabase_url.
+const envValue = (...names) => {
+  for (const name of names) {
+    if (process.env[name]) return process.env[name];
+  }
+  return "";
+};
+
 const publicConfig = {
-  supabaseUrl: process.env.SUPABASE_URL || "",
-  supabaseAnonKey: process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || "",
+  supabaseUrl: envValue("SUPABASE_URL", "Supabase_url"),
+  supabaseAnonKey: envValue("SUPABASE_ANON_KEY", "Supabase_anon_key", "SUPABASE_PUBLISHABLE_KEY", "Supabase_publishable_key"),
 };
 
 http
