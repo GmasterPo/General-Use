@@ -1,0 +1,45 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.generaluse.timeclock"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.generaluse.timeclock"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0-beta"
+    }
+
+    buildTypes {
+        debug {
+            versionNameSuffix "-debug"
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Copy the web app files from the repo root into the Android assets folder.
+// config.js is not copied here. The workflow writes it from repo secrets.
+def webAssetsDir = layout.projectDirectory.dir("src/main/assets/www")
+
+tasks.register("copyWebAssets", Copy) {
+    from(rootProject.projectDir.parentFile) {
+        include "index.html", "styles.css", "app.js", "vendor/**"
+    }
+    into(webAssetsDir)
+}
+
+tasks.named("preBuild") {
+    dependsOn "copyWebAssets"
+}

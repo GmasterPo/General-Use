@@ -1,0 +1,11 @@
+# Android build output and local files
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Web files copied into the APK assets at build time
+android/app/src/main/assets/www/index.html
+android/app/src/main/assets/www/styles.css
+android/app/src/main/assets/www/app.js
+android/app/src/main/assets/www/vendor/
