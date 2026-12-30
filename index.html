@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Time Clock</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <h1>Time Clock</h1>
+      <span id="clock-now" class="now" aria-hidden="true"></span>
+    </header>
+
+    <section class="card punch-card" aria-live="polite">
+      <p id="status-text" class="status">Not clocked in</p>
+      <p id="elapsed" class="elapsed">0h 00m</p>
+      <p id="since" class="since"></p>
+      <div class="punch-buttons">
+        <button id="clock-in" class="punch-btn in" type="button">Clock In</button>
+        <button id="clock-out" class="punch-btn out" type="button" disabled>Clock Out</button>
+      </div>
+    </section>
+
+    <section class="card period-card">
+      <div class="card-head">
+        <h2>Current pay period</h2>
+        <button id="toggle-settings" class="link-btn" type="button" aria-expanded="false" aria-controls="settings-form">Settings</button>
+      </div>
+      <p id="period-range" class="period-range"></p>
+      <p class="period-total"><span id="period-hours">0h 00m</span> <span class="muted">worked this period</span></p>
+
+      <form id="settings-form" class="settings" hidden>
+        <label for="period-type">Pay period</label>
+        <select id="period-type">
+          <option value="weekly">Weekly (7 days)</option>
+          <option value="biweekly">Bi-weekly (14 days)</option>
+          <option value="semimonthly">Semi-monthly (1st&ndash;15th, 16th&ndash;end)</option>
+          <option value="monthly">Monthly (1st&ndash;end)</option>
+          <option value="custom">Custom (set number of days)</option>
+        </select>
+
+        <div id="anchor-row" class="field-row">
+          <label for="anchor-date">First day of a pay period</label>
+          <input id="anchor-date" type="date">
+        </div>
+
+        <div id="custom-row" class="field-row" hidden>
+          <label for="custom-days">Days per period</label>
+          <input id="custom-days" type="number" min="1" max="366" step="1" value="14">
+        </div>
+
+        <p id="settings-hint" class="muted small"></p>
+      </form>
+    </section>
+
+    <section class="card entries-card">
+      <h2>Entries this period</h2>
+      <ul id="entries" class="entries"></ul>
+      <p id="no-entries" class="muted">No punches in this period yet.</p>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
