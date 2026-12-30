@@ -110,6 +110,10 @@
 
   let settings = Object.assign({}, defaultSettings, loadJSON(STORAGE_SETTINGS, {}));
 
+  // Id of the entry that is open in the inline edit form, or null.
+  let editingId = null;
+  let editFormShown = false;
+
   function saveEntries() {
     saveJSON(STORAGE_ENTRIES, entries);
   }
@@ -180,6 +184,10 @@
 
   function clockIn() {
     if (getActiveEntry()) return;
+    if (editingId !== null) {
+      editingId = null;
+      editFormShown = false;
+    }
     entries.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, in: new Date().toISOString(), out: null });
     saveEntries();
     render();
@@ -188,6 +196,10 @@
   function clockOut() {
     const active = getActiveEntry();
     if (!active) return;
+    if (editingId !== null) {
+      editingId = null;
+      editFormShown = false;
+    }
     const out = new Date().toISOString();
     active.out = Date.parse(out) < Date.parse(active.in) ? active.in : out;
     saveEntries();
@@ -251,6 +263,199 @@
   els.clockIn.addEventListener("click", clockIn);
   els.clockOut.addEventListener("click", clockOut);
 
+  // ---------- entry rows and edit form ----------
+
+  function toLocalInputValue(iso) {
+    const d = new Date(iso);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function startEditing(id) {
+    editingId = id;
+    editFormShown = false;
+    render();
+  }
+
+  function stopEditing() {
+    editingId = null;
+    editFormShown = false;
+    render();
+  }
+
+  function deleteEntry(id) {
+    if (!window.confirm("Delete this punch entry?")) return;
+    entries = entries.filter((x) => x.id !== id);
+    if (editingId === id) {
+      editingId = null;
+      editFormShown = false;
+    }
+    saveEntries();
+    render();
+  }
+
+  function buildEntryRow(entry, startMs, endMs, nowMs) {
+    const li = document.createElement("li");
+    li.className = "entry";
+
+    const left = document.createElement("div");
+    const dateEl = document.createElement("span");
+    dateEl.className = "entry-date";
+    dateEl.textContent = dayFmt.format(new Date(entry.in));
+    const timesEl = document.createElement("span");
+    timesEl.className = "entry-times";
+    timesEl.textContent = entry.out
+      ? `${timeFmt.format(new Date(entry.in))} – ${timeFmt.format(new Date(entry.out))}`
+      : `${timeFmt.format(new Date(entry.in))} – now`;
+    left.append(dateEl, timesEl);
+
+    const right = document.createElement("div");
+    right.className = "entry-right";
+
+    const durEl = document.createElement("span");
+    durEl.className = "entry-dur" + (entry.out ? "" : " open");
+    durEl.textContent = formatDuration(entryDurationIn(entry, startMs, endMs, nowMs));
+
+    const actions = document.createElement("div");
+    actions.className = "entry-actions";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "icon-btn";
+    editBtn.textContent = "Edit";
+    editBtn.setAttribute("aria-label", `Edit punch on ${dayFmt.format(new Date(entry.in))}`);
+    editBtn.addEventListener("click", () => startEditing(entry.id));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "icon-btn danger";
+    delBtn.textContent = "Delete";
+    delBtn.setAttribute("aria-label", `Delete punch on ${dayFmt.format(new Date(entry.in))}`);
+    delBtn.addEventListener("click", () => deleteEntry(entry.id));
+
+    actions.append(editBtn, delBtn);
+    right.append(durEl, actions);
+    li.append(left, right);
+    return li;
+  }
+
+  function buildEditRow(entry) {
+    const li = document.createElement("li");
+    li.className = "entry editing";
+
+    const form = document.createElement("form");
+    form.className = "edit-form";
+    form.noValidate = true;
+
+    const inRow = document.createElement("div");
+    inRow.className = "field-row";
+    const inLabel = document.createElement("label");
+    inLabel.textContent = "Clock in";
+    const inInput = document.createElement("input");
+    inInput.type = "datetime-local";
+    inInput.className = "edit-in";
+    inInput.value = toLocalInputValue(entry.in);
+    inLabel.htmlFor = inInput.id = `edit-in-${entry.id}`;
+    inRow.append(inLabel, inInput);
+
+    const outRow = document.createElement("div");
+    outRow.className = "field-row";
+    const outLabel = document.createElement("label");
+    outLabel.textContent = "Clock out";
+    const outInput = document.createElement("input");
+    outInput.type = "datetime-local";
+    outInput.className = "edit-out";
+    outInput.value = entry.out ? toLocalInputValue(entry.out) : "";
+    outLabel.htmlFor = outInput.id = `edit-out-${entry.id}`;
+    outRow.append(outLabel, outInput);
+
+    const hint = document.createElement("p");
+    hint.className = "muted small";
+    hint.textContent = "Leave Clock out empty to keep this punch open. Only one punch can be open at a time.";
+
+    const error = document.createElement("p");
+    error.className = "edit-error";
+    error.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.className = "edit-actions";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "btn save";
+    saveBtn.textContent = "Save";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn cancel";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", stopEditing);
+
+    actions.append(saveBtn, cancelBtn);
+    form.append(inRow, outRow, hint, error, actions);
+
+    const showError = (msg) => {
+      error.textContent = msg;
+      error.hidden = false;
+    };
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      error.hidden = true;
+      if (!inInput.value) {
+        showError("Enter a clock-in time.");
+        return;
+      }
+      const inMs = new Date(inInput.value).getTime();
+      if (!Number.isFinite(inMs)) {
+        showError("Enter a valid clock-in time.");
+        return;
+      }
+      let outMs = null;
+      if (outInput.value) {
+        outMs = new Date(outInput.value).getTime();
+        if (!Number.isFinite(outMs)) {
+          showError("Enter a valid clock-out time.");
+          return;
+        }
+        if (outMs < inMs) {
+          showError("Clock out must be at or after clock in.");
+          return;
+        }
+      } else if (entries.some((x) => x.id !== entry.id && !x.out)) {
+        showError("Another punch is still open. Clock it out first.");
+        return;
+      }
+
+      entry.in = new Date(inMs).toISOString();
+      entry.out = outMs === null ? null : new Date(outMs).toISOString();
+      saveEntries();
+      editingId = null;
+      editFormShown = false;
+      render();
+    });
+
+    li.append(form);
+    return li;
+  }
+
+  function renderEntries(inPeriod, startMs, endMs, nowMs) {
+    els.entries.textContent = "";
+    editFormShown = false;
+    for (const entry of inPeriod) {
+      if (entry.id === editingId) {
+        els.entries.append(buildEditRow(entry));
+        editFormShown = true;
+      } else {
+        els.entries.append(buildEntryRow(entry, startMs, endMs, nowMs));
+      }
+    }
+    els.noEntries.hidden = inPeriod.length > 0;
+    if (editFormShown) {
+      const first = els.entries.querySelector(".edit-in");
+      if (first) first.focus();
+    }
+  }
+
   // ---------- render ----------
 
   function render() {
@@ -297,30 +502,11 @@
 
     inPeriod.sort((a, b) => Date.parse(b.in) - Date.parse(a.in));
 
-    els.entries.textContent = "";
-    for (const entry of inPeriod) {
-      const li = document.createElement("li");
-      li.className = "entry";
-
-      const left = document.createElement("div");
-      const dateEl = document.createElement("span");
-      dateEl.className = "entry-date";
-      dateEl.textContent = dayFmt.format(new Date(entry.in));
-      const timesEl = document.createElement("span");
-      timesEl.className = "entry-times";
-      timesEl.textContent = entry.out
-        ? `${timeFmt.format(new Date(entry.in))} – ${timeFmt.format(new Date(entry.out))}`
-        : `${timeFmt.format(new Date(entry.in))} – now`;
-      left.append(dateEl, timesEl);
-
-      const durEl = document.createElement("span");
-      durEl.className = "entry-dur" + (entry.out ? "" : " open");
-      durEl.textContent = formatDuration(entryDurationIn(entry, startMs, endMs, nowMs));
-
-      li.append(left, durEl);
-      els.entries.append(li);
+    // Skip the list while an edit form is open, so the form does not lose focus
+    // or typed values when the timer repaints every second.
+    if (editingId === null || !editFormShown) {
+      renderEntries(inPeriod, startMs, endMs, nowMs);
     }
-    els.noEntries.hidden = inPeriod.length > 0;
 
     document.title = active
       ? `Time Clock – ${els.elapsed.textContent}`
