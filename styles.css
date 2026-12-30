@@ -234,8 +234,8 @@ input[type="number"] {
   font-size: 0.95rem;
 }
 
-.entries-card h2 {
-  margin-bottom: 10px;
+.entries-card .card-head {
+  margin-bottom: 6px;
 }
 
 .entries {

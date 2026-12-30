@@ -26,6 +26,7 @@
     periodHours: $("period-hours"),
     entries: $("entries"),
     noEntries: $("no-entries"),
+    addPunch: $("add-punch"),
   };
 
   // ---------- storage ----------
@@ -113,6 +114,19 @@
   // Id of the entry that is open in the inline edit form, or null.
   let editingId = null;
   let editFormShown = false;
+  let addingPunch = false;
+  let addFormShown = false;
+
+  function makeId() {
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function closeForms() {
+    editingId = null;
+    editFormShown = false;
+    addingPunch = false;
+    addFormShown = false;
+  }
 
   function saveEntries() {
     saveJSON(STORAGE_ENTRIES, entries);
@@ -184,11 +198,8 @@
 
   function clockIn() {
     if (getActiveEntry()) return;
-    if (editingId !== null) {
-      editingId = null;
-      editFormShown = false;
-    }
-    entries.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, in: new Date().toISOString(), out: null });
+    closeForms();
+    entries.push({ id: makeId(), in: new Date().toISOString(), out: null });
     saveEntries();
     render();
   }
@@ -196,10 +207,7 @@
   function clockOut() {
     const active = getActiveEntry();
     if (!active) return;
-    if (editingId !== null) {
-      editingId = null;
-      editFormShown = false;
-    }
+    closeForms();
     const out = new Date().toISOString();
     active.out = Date.parse(out) < Date.parse(active.in) ? active.in : out;
     saveEntries();
@@ -271,27 +279,37 @@
   }
 
   function startEditing(id) {
+    closeForms();
     editingId = id;
-    editFormShown = false;
+    render();
+  }
+
+  function startAdding() {
+    closeForms();
+    addingPunch = true;
     render();
   }
 
   function stopEditing() {
-    editingId = null;
-    editFormShown = false;
+    closeForms();
     render();
   }
 
   function deleteEntry(id) {
     if (!window.confirm("Delete this punch entry?")) return;
     entries = entries.filter((x) => x.id !== id);
-    if (editingId === id) {
-      editingId = null;
-      editFormShown = false;
-    }
+    if (editingId === id) closeForms();
     saveEntries();
     render();
   }
+
+  els.addPunch.addEventListener("click", () => {
+    if (addingPunch) {
+      stopEditing();
+    } else {
+      startAdding();
+    }
+  });
 
   function buildEntryRow(entry, startMs, endMs, nowMs) {
     const li = document.createElement("li");
@@ -338,7 +356,11 @@
     return li;
   }
 
+  // Builds the form for one entry. Pass null to build the "Add punch" form.
   function buildEditRow(entry) {
+    const isNew = entry === null;
+    const key = isNew ? "new" : entry.id;
+
     const li = document.createElement("li");
     li.className = "entry editing";
 
@@ -353,8 +375,8 @@
     const inInput = document.createElement("input");
     inInput.type = "datetime-local";
     inInput.className = "edit-in";
-    inInput.value = toLocalInputValue(entry.in);
-    inLabel.htmlFor = inInput.id = `edit-in-${entry.id}`;
+    inInput.value = isNew ? "" : toLocalInputValue(entry.in);
+    inLabel.htmlFor = inInput.id = `edit-in-${key}`;
     inRow.append(inLabel, inInput);
 
     const outRow = document.createElement("div");
@@ -364,13 +386,15 @@
     const outInput = document.createElement("input");
     outInput.type = "datetime-local";
     outInput.className = "edit-out";
-    outInput.value = entry.out ? toLocalInputValue(entry.out) : "";
-    outLabel.htmlFor = outInput.id = `edit-out-${entry.id}`;
+    outInput.value = isNew || !entry.out ? "" : toLocalInputValue(entry.out);
+    outLabel.htmlFor = outInput.id = `edit-out-${key}`;
     outRow.append(outLabel, outInput);
 
     const hint = document.createElement("p");
     hint.className = "muted small";
-    hint.textContent = "Leave Clock out empty to keep this punch open. Only one punch can be open at a time.";
+    hint.textContent = isNew
+      ? "Enter the clock-in and clock-out times of the shift you forgot to punch."
+      : "Leave Clock out empty to keep this punch open. Only one punch can be open at a time.";
 
     const error = document.createElement("p");
     error.className = "edit-error";
@@ -382,7 +406,7 @@
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
     saveBtn.className = "btn save";
-    saveBtn.textContent = "Save";
+    saveBtn.textContent = isNew ? "Add punch" : "Save";
 
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
@@ -410,6 +434,10 @@
         showError("Enter a valid clock-in time.");
         return;
       }
+      if (isNew && !outInput.value) {
+        showError("Enter a clock-out time.");
+        return;
+      }
       let outMs = null;
       if (outInput.value) {
         outMs = new Date(outInput.value).getTime();
@@ -421,16 +449,21 @@
           showError("Clock out must be at or after clock in.");
           return;
         }
-      } else if (entries.some((x) => x.id !== entry.id && !x.out)) {
+      } else if (entries.some((x) => (isNew || x.id !== entry.id) && !x.out)) {
         showError("Another punch is still open. Clock it out first.");
         return;
       }
 
-      entry.in = new Date(inMs).toISOString();
-      entry.out = outMs === null ? null : new Date(outMs).toISOString();
+      const inIso = new Date(inMs).toISOString();
+      const outIso = outMs === null ? null : new Date(outMs).toISOString();
+      if (isNew) {
+        entries.push({ id: makeId(), in: inIso, out: outIso });
+      } else {
+        entry.in = inIso;
+        entry.out = outIso;
+      }
       saveEntries();
-      editingId = null;
-      editFormShown = false;
+      closeForms();
       render();
     });
 
@@ -441,16 +474,22 @@
   function renderEntries(inPeriod, startMs, endMs, nowMs) {
     els.entries.textContent = "";
     editFormShown = false;
+    addFormShown = false;
+    if (addingPunch) {
+      els.entries.append(buildEditRow(null));
+      addFormShown = true;
+    }
     for (const entry of inPeriod) {
-      if (entry.id === editingId) {
+      if (!addingPunch && entry.id === editingId) {
         els.entries.append(buildEditRow(entry));
         editFormShown = true;
       } else {
         els.entries.append(buildEntryRow(entry, startMs, endMs, nowMs));
       }
     }
-    els.noEntries.hidden = inPeriod.length > 0;
-    if (editFormShown) {
+    els.noEntries.hidden = inPeriod.length > 0 || addingPunch;
+    els.addPunch.setAttribute("aria-expanded", String(addingPunch));
+    if (editFormShown || addFormShown) {
       const first = els.entries.querySelector(".edit-in");
       if (first) first.focus();
     }
@@ -502,9 +541,11 @@
 
     inPeriod.sort((a, b) => Date.parse(b.in) - Date.parse(a.in));
 
-    // Skip the list while an edit form is open, so the form does not lose focus
-    // or typed values when the timer repaints every second.
-    if (editingId === null || !editFormShown) {
+    // Skip the list while an entry form is open, so the form does not lose
+    // focus or typed values when the timer repaints every second.
+    const editOpen = editingId !== null && editFormShown;
+    const addOpen = addingPunch && addFormShown;
+    if (!editOpen && !addOpen) {
       renderEntries(inPeriod, startMs, endMs, nowMs);
     }
 
