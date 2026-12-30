@@ -3,12 +3,19 @@
 
   const STORAGE_ENTRIES = "timeclock.entries.v1";
   const STORAGE_SETTINGS = "timeclock.settings.v1";
+  const SYNC_TABLE = "timeclock_state";
   const DAY_MS = 86400000;
+  const MAX_BREAK_MINUTES = 1440;
+  const MAX_NOTE_LENGTH = 200;
 
   const $ = (id) => document.getElementById(id);
 
   const els = {
     clockNow: $("clock-now"),
+    accountStatus: $("account-status"),
+    syncStatus: $("sync-status"),
+    signIn: $("sign-in"),
+    signOut: $("sign-out"),
     statusText: $("status-text"),
     elapsed: $("elapsed"),
     since: $("since"),
@@ -130,10 +137,20 @@
 
   function saveEntries() {
     saveJSON(STORAGE_ENTRIES, entries);
+    noteLocalChange();
   }
 
   function saveSettings() {
     saveJSON(STORAGE_SETTINGS, settings);
+    noteLocalChange();
+  }
+
+  // ---------- break and note helpers ----------
+
+  function getBreakMinutes(entry) {
+    const n = Number(entry.breakMinutes);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.floor(n);
   }
 
   // ---------- pay period math ----------
@@ -181,13 +198,19 @@
     return { startDay, endDay, start, endExclusive };
   }
 
+  // Worked time of one entry inside [startMs, endMs), with the unpaid break removed.
   function entryDurationIn(entry, startMs, endMs, nowMs) {
     const inMs = Date.parse(entry.in);
     const outMs = entry.out ? Date.parse(entry.out) : nowMs;
     if (!Number.isFinite(inMs) || !Number.isFinite(outMs)) return 0;
+    const gross = Math.max(0, outMs - inMs);
     const overlapStart = Math.max(inMs, startMs);
     const overlapEnd = Math.min(outMs, endMs);
-    return Math.max(0, overlapEnd - overlapStart);
+    const overlap = overlapEnd - overlapStart;
+    if (overlap <= 0 || gross <= 0) return 0;
+    const breakMs = Math.min(getBreakMinutes(entry) * 60000, gross);
+    // Remove the break in proportion to the part of the shift inside the period.
+    return Math.max(0, overlap - breakMs * (overlap / gross));
   }
 
   // ---------- actions ----------
@@ -199,7 +222,14 @@
   function clockIn() {
     if (getActiveEntry()) return;
     closeForms();
-    entries.push({ id: makeId(), in: new Date().toISOString(), out: null });
+    entries.push({
+      id: makeId(),
+      in: new Date().toISOString(),
+      out: null,
+      breakMinutes: 0,
+      note: "",
+      updatedAt: Date.now(),
+    });
     saveEntries();
     render();
   }
@@ -210,6 +240,7 @@
     closeForms();
     const out = new Date().toISOString();
     active.out = Date.parse(out) < Date.parse(active.in) ? active.in : out;
+    active.updatedAt = Date.now();
     saveEntries();
     render();
   }
@@ -326,6 +357,20 @@
       : `${timeFmt.format(new Date(entry.in))} – now`;
     left.append(dateEl, timesEl);
 
+    const breakMinutes = getBreakMinutes(entry);
+    if (breakMinutes > 0) {
+      const breakEl = document.createElement("span");
+      breakEl.className = "entry-meta";
+      breakEl.textContent = `Unpaid break: ${breakMinutes} min`;
+      left.append(breakEl);
+    }
+    if (entry.note) {
+      const noteEl = document.createElement("span");
+      noteEl.className = "entry-meta entry-note";
+      noteEl.textContent = `Note: ${entry.note}`;
+      left.append(noteEl);
+    }
+
     const right = document.createElement("div");
     right.className = "entry-right";
 
@@ -390,6 +435,35 @@
     outLabel.htmlFor = outInput.id = `edit-out-${key}`;
     outRow.append(outLabel, outInput);
 
+    const breakRow = document.createElement("div");
+    breakRow.className = "field-row";
+    const breakLabel = document.createElement("label");
+    breakLabel.textContent = "Unpaid break (minutes, optional)";
+    const breakInput = document.createElement("input");
+    breakInput.type = "number";
+    breakInput.className = "edit-break";
+    breakInput.min = "0";
+    breakInput.max = String(MAX_BREAK_MINUTES);
+    breakInput.step = "1";
+    breakInput.inputMode = "numeric";
+    breakInput.placeholder = "0";
+    breakInput.value = isNew || !getBreakMinutes(entry) ? "" : String(getBreakMinutes(entry));
+    breakLabel.htmlFor = breakInput.id = `edit-break-${key}`;
+    breakRow.append(breakLabel, breakInput);
+
+    const noteRow = document.createElement("div");
+    noteRow.className = "field-row";
+    const noteLabel = document.createElement("label");
+    noteLabel.textContent = "Note (optional)";
+    const noteInput = document.createElement("input");
+    noteInput.type = "text";
+    noteInput.className = "edit-note";
+    noteInput.maxLength = MAX_NOTE_LENGTH;
+    noteInput.placeholder = "Why this punch was corrected";
+    noteInput.value = isNew ? "" : entry.note || "";
+    noteLabel.htmlFor = noteInput.id = `edit-note-${key}`;
+    noteRow.append(noteLabel, noteInput);
+
     const hint = document.createElement("p");
     hint.className = "muted small";
     hint.textContent = isNew
@@ -415,7 +489,7 @@
     cancelBtn.addEventListener("click", stopEditing);
 
     actions.append(saveBtn, cancelBtn);
-    form.append(inRow, outRow, hint, error, actions);
+    form.append(inRow, outRow, breakRow, noteRow, hint, error, actions);
 
     const showError = (msg) => {
       error.textContent = msg;
@@ -454,13 +528,35 @@
         return;
       }
 
+      const breakRaw = breakInput.value.trim();
+      let breakMinutes = 0;
+      if (breakRaw !== "") {
+        breakMinutes = Number(breakRaw);
+        if (!Number.isFinite(breakMinutes) || !Number.isInteger(breakMinutes) || breakMinutes < 0) {
+          showError("Break must be a whole number of minutes, 0 or more.");
+          return;
+        }
+        if (breakMinutes > MAX_BREAK_MINUTES) {
+          showError(`Break cannot be more than ${MAX_BREAK_MINUTES} minutes.`);
+          return;
+        }
+        if (outMs !== null && breakMinutes * 60000 > outMs - inMs) {
+          showError("Break cannot be longer than the time between clock in and clock out.");
+          return;
+        }
+      }
+      const note = noteInput.value.trim().slice(0, MAX_NOTE_LENGTH);
+
       const inIso = new Date(inMs).toISOString();
       const outIso = outMs === null ? null : new Date(outMs).toISOString();
       if (isNew) {
-        entries.push({ id: makeId(), in: inIso, out: outIso });
+        entries.push({ id: makeId(), in: inIso, out: outIso, breakMinutes, note, updatedAt: Date.now() });
       } else {
         entry.in = inIso;
         entry.out = outIso;
+        entry.breakMinutes = breakMinutes;
+        entry.note = note;
+        entry.updatedAt = Date.now();
       }
       saveEntries();
       closeForms();
@@ -495,6 +591,230 @@
     }
   }
 
+  // ---------- cloud sync (Supabase + Google sign-in) ----------
+
+  const cloudConfig = window.TIMECLOCK_CONFIG || {};
+  let syncClient = null;
+  if (cloudConfig.supabaseUrl && cloudConfig.supabaseAnonKey && window.supabase && window.supabase.createClient) {
+    try {
+      syncClient = window.supabase.createClient(cloudConfig.supabaseUrl, cloudConfig.supabaseAnonKey, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+      });
+    } catch {
+      syncClient = null;
+    }
+  }
+
+  let currentUser = null;
+  let pendingPush = false;
+  let pushing = false;
+  let pushTimer = null;
+  let syncMessage = "";
+
+  function setSyncMessage(msg) {
+    syncMessage = msg;
+    renderAccount();
+  }
+
+  function renderAccount() {
+    if (!syncClient) {
+      els.accountStatus.textContent = "Sign-in is not set up yet. Punches stay on this device.";
+      els.signIn.hidden = true;
+      els.signOut.hidden = true;
+      els.syncStatus.hidden = true;
+      return;
+    }
+    if (currentUser) {
+      els.accountStatus.textContent = `Signed in as ${currentUser.email || "your Google account"}`;
+      els.signIn.hidden = true;
+      els.signOut.hidden = false;
+      els.syncStatus.hidden = !syncMessage;
+      els.syncStatus.textContent = syncMessage;
+    } else {
+      els.accountStatus.textContent = "Saved on this device only. Sign in to sync punches across devices.";
+      els.signIn.hidden = false;
+      els.signOut.hidden = true;
+      els.syncStatus.hidden = true;
+    }
+  }
+
+  function entryUpdatedAt(entry) {
+    const stamp = Number(entry.updatedAt);
+    if (Number.isFinite(stamp) && stamp > 0) return stamp;
+    const fromIn = Date.parse(entry.in);
+    return Number.isFinite(fromIn) ? fromIn : 0;
+  }
+
+  function mergeEntries(localList, remoteList) {
+    const map = new Map();
+    for (const e of localList || []) {
+      if (e && e.id) map.set(e.id, e);
+    }
+    for (const e of remoteList || []) {
+      if (!e || !e.id) continue;
+      const existing = map.get(e.id);
+      if (!existing || entryUpdatedAt(e) > entryUpdatedAt(existing)) map.set(e.id, e);
+    }
+    return [...map.values()];
+  }
+
+  // Replace local data with a copy from the cloud. Does not mark a change to push.
+  function adoptRemote(remoteEntries, remoteSettings) {
+    entries = Array.isArray(remoteEntries) ? remoteEntries : [];
+    settings = Object.assign({}, defaultSettings, remoteSettings || {});
+    saveJSON(STORAGE_ENTRIES, entries);
+    saveJSON(STORAGE_SETTINGS, settings);
+    closeForms();
+    syncSettingsUI();
+    render();
+  }
+
+  function noteLocalChange() {
+    if (!currentUser) return;
+    pendingPush = true;
+    setSyncMessage("Saving to your account…");
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      pushState();
+    }, 600);
+  }
+
+  async function pushState() {
+    if (!currentUser || !syncClient) return;
+    if (pushing) {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => {
+        pushState();
+      }, 600);
+      return;
+    }
+    pushing = true;
+    const user = currentUser;
+    try {
+      const { error } = await syncClient.from(SYNC_TABLE).upsert(
+        {
+          user_id: user.id,
+          entries,
+          settings,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "user_id" }
+      );
+      if (error) throw error;
+      if (currentUser && currentUser.id === user.id) {
+        pendingPush = false;
+        setSyncMessage("Synced");
+      }
+    } catch {
+      if (currentUser && currentUser.id === user.id) {
+        setSyncMessage("Sync failed. Changes are saved on this device.");
+      }
+    } finally {
+      pushing = false;
+    }
+  }
+
+  // mergeLocal is true on sign-in: keep punches from this device and combine them
+  // with the cloud copy. Later pulls take the cloud copy as the source of truth.
+  async function pullState(mergeLocal) {
+    if (!currentUser || !syncClient || pushing) return;
+    const user = currentUser;
+    setSyncMessage("Checking for changes…");
+    try {
+      const { data, error } = await syncClient
+        .from(SYNC_TABLE)
+        .select("entries, settings")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (error) throw error;
+      if (!currentUser || currentUser.id !== user.id) return;
+      if (data) {
+        if (mergeLocal || pendingPush) {
+          entries = mergeEntries(entries, data.entries);
+          saveJSON(STORAGE_ENTRIES, entries);
+          render();
+          await pushState();
+        } else {
+          adoptRemote(data.entries, data.settings);
+          setSyncMessage("Synced");
+        }
+      } else {
+        // No cloud copy yet: upload what is on this device.
+        await pushState();
+      }
+    } catch {
+      setSyncMessage("Could not reach the cloud. Changes are saved on this device.");
+    }
+  }
+
+  async function applyUser(user, allowPull) {
+    if (!user) {
+      currentUser = null;
+      pendingPush = false;
+      clearTimeout(pushTimer);
+      renderAccount();
+      return;
+    }
+    const changed = !currentUser || currentUser.id !== user.id;
+    currentUser = user;
+    renderAccount();
+    if (changed && allowPull) {
+      pendingPush = false;
+      await pullState(true);
+    }
+  }
+
+  if (syncClient) {
+    syncClient.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || !session) {
+        if (event === "SIGNED_OUT") {
+          setTimeout(() => {
+            applyUser(null, false);
+          }, 0);
+        } else if (event === "INITIAL_SESSION") {
+          setTimeout(() => {
+            applyUser(null, false);
+          }, 0);
+        }
+        return;
+      }
+      if (event === "SIGNED_IN" || event === "INITIAL_SESSION") {
+        const user = session.user;
+        setTimeout(() => {
+          applyUser(user, true);
+        }, 0);
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && currentUser) {
+        pullState(false);
+      }
+    });
+  }
+
+  els.signIn.addEventListener("click", async () => {
+    if (!syncClient) return;
+    try {
+      const { error } = await syncClient.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: window.location.origin + window.location.pathname },
+      });
+      if (error) setSyncMessage("Google sign-in could not start.");
+    } catch {
+      setSyncMessage("Google sign-in could not start.");
+    }
+  });
+
+  els.signOut.addEventListener("click", async () => {
+    if (!syncClient) return;
+    try {
+      await syncClient.auth.signOut();
+    } catch {
+      setSyncMessage("Sign-out failed. Try again.");
+    }
+  });
+
   // ---------- render ----------
 
   function render() {
@@ -507,7 +827,11 @@
     if (active) {
       els.statusText.textContent = "Clocked in";
       els.statusText.classList.add("is-in");
-      els.elapsed.textContent = formatDuration(nowMs - Date.parse(active.in));
+      const activeMs = Math.max(
+        0,
+        entryDurationIn(active, Date.parse(active.in), nowMs + 1000, nowMs)
+      );
+      els.elapsed.textContent = formatDuration(activeMs);
       els.since.textContent = `Since ${timeFmt.format(new Date(active.in))}`;
       els.clockIn.disabled = true;
       els.clockOut.disabled = false;
@@ -557,6 +881,7 @@
   // ---------- start ----------
 
   syncSettingsUI();
+  renderAccount();
   render();
   setInterval(render, 1000);
 })();
